@@ -8,7 +8,7 @@ import streamlit as st
 from supabase import Client, create_client
 
 # ==============================================================================
-# PAGE CONFIG & EXCLUSIVE 16 LEAGUES
+# PAGE CONFIG & EXCLUSIVE 16 LEAGUES (BRAZILIAN SERIE A REMOVED)
 # ==============================================================================
 st.set_page_config(
     page_title="AlphaStake",
@@ -49,9 +49,9 @@ FINISHED_TOKENS = (
 )
 
 MARKET_TEMPLATES: list[dict[str, Any]] = [
+    {"market": "Double Chance 1X", "base_odds": 1.27},
     {"market": "Over 1.5 Match Goals", "base_odds": 1.24},
     {"market": "Home Team Over 0.5 Goals", "base_odds": 1.21},
-    {"market": "Double Chance 1X", "base_odds": 1.27},
     {"market": "Both Teams to Score (BTTS - Yes)", "base_odds": 1.34},
     {"market": "Over 2.5 Match Goals", "base_odds": 1.62},
 ]
@@ -163,6 +163,7 @@ def init_session_state() -> None:
         "tickets": [],
         "current_slip": [],
         "fixture_cache_bust": 0,
+        "last_feed_errors": [],
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -245,8 +246,32 @@ def update_weights_in_db(sb: Client | None, username: str, weights: dict[str, An
 
 
 # ==============================================================================
-# ESPN FIXTURE FEED & COMPLETED RESULTS LOOKUP
+# ESPN FIXTURE FEED, TEAM FORM PARSER & COMPLETED RESULTS LOOKUP
 # ==============================================================================
+def _extract_competitor_strength(comp_entry: dict[str, Any]) -> float:
+    form_str = str(comp_entry.get("form") or "").upper()
+    pts_map = {"W": 3.0, "D": 1.0, "L": 0.0}
+    if form_str:
+        return sum(pts_map.get(ch, 0.0) for ch in form_str[-5:])
+
+    records = comp_entry.get("records") or []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        summary = str(rec.get("summary") or "")
+        parts = summary.split("-")
+        if len(parts) >= 2:
+            try:
+                wins = float(parts[0])
+                draws = float(parts[1]) if len(parts) >= 3 else 0.0
+                losses = float(parts[2]) if len(parts) >= 3 else 0.0
+                played = max(1.0, wins + draws + losses)
+                return ((wins * 3.0 + draws) / played) * 5.0
+            except ValueError:
+                continue
+    return 5.0
+
+
 def _parse_espn_event(event: dict[str, Any], league_name: str, weight: float) -> dict[str, Any] | None:
     ev_id = str(event.get("id", ""))
     competitions = event.get("competitions", [])
@@ -270,6 +295,9 @@ def _parse_espn_event(event: dict[str, Any], league_name: str, weight: float) ->
         or away_comp.get("team", {}).get("displayName")
         or "Away"
     )
+
+    home_strength = _extract_competitor_strength(home_comp)
+    away_strength = _extract_competitor_strength(away_comp)
 
     try:
         home_score = int(float(home_comp.get("score", 0) or 0))
@@ -301,6 +329,8 @@ def _parse_espn_event(event: dict[str, Any], league_name: str, weight: float) ->
         "weight": weight,
         "home": home_team,
         "away": away_team,
+        "home_strength": home_strength,
+        "away_strength": away_strength,
         "home_score": home_score,
         "away_score": away_score,
         "matchup": f"{home_team} vs {away_team}",
@@ -313,7 +343,9 @@ def _parse_espn_event(event: dict[str, Any], league_name: str, weight: float) ->
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_espn_fixtures(window_days: int, cache_bust: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def fetch_espn_fixtures(
+    window_days: int, cache_bust: int
+) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     _ = cache_bust
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(days=window_days)
@@ -325,6 +357,18 @@ def fetch_espn_fixtures(window_days: int, cache_bust: int) -> tuple[list[dict[st
     all_upcoming: list[dict[str, Any]] = []
     league_counts: dict[str, int] = {cfg["name"]: 0 for cfg in LEAGUE_CONFIG}
     seen_ids: set[str] = set()
+    errors: list[str] = []
+
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        }
+    )
 
     for cfg in LEAGUE_CONFIG:
         league_name = cfg["name"]
@@ -332,13 +376,15 @@ def fetch_espn_fixtures(window_days: int, cache_bust: int) -> tuple[list[dict[st
         weight = cfg["weight"]
 
         for d_str in dates_to_query:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={d_str}"
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={d_str}&limit=500"
             try:
-                resp = requests.get(url, timeout=6)
+                resp = session.get(url, timeout=8)
                 if resp.status_code != 200:
+                    errors.append(f"{slug} ({d_str}): HTTP {resp.status_code}")
                     continue
                 payload = resp.json()
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{slug} ({d_str}): {type(exc).__name__}")
                 continue
 
             for event in payload.get("events", []):
@@ -348,9 +394,7 @@ def fetch_espn_fixtures(window_days: int, cache_bust: int) -> tuple[list[dict[st
 
                 kickoff_dt = parsed.get("kickoff_dt")
                 if kickoff_dt is not None:
-                    if kickoff_dt <= now_utc:
-                        continue
-                    if kickoff_dt > cutoff_utc:
+                    if kickoff_dt <= now_utc or kickoff_dt > cutoff_utc:
                         continue
 
                 if not is_upcoming_fixture(parsed):
@@ -361,7 +405,7 @@ def fetch_espn_fixtures(window_days: int, cache_bust: int) -> tuple[list[dict[st
                 league_counts[league_name] = league_counts.get(league_name, 0) + 1
 
     active_league_counts = {k: v for k, v in league_counts.items() if v > 0}
-    return all_upcoming, active_league_counts
+    return all_upcoming, active_league_counts, errors[:6]
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -374,14 +418,25 @@ def fetch_recent_finished_results(days_back: int, cache_bust: int) -> dict[str, 
     ]
     results_by_pair: dict[str, tuple[int, int]] = {}
 
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        }
+    )
+
     for cfg in LEAGUE_CONFIG:
         league_name = cfg["name"]
         slug = cfg["slug"]
         weight = cfg["weight"]
         for d_str in dates_to_query:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={d_str}"
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={d_str}&limit=500"
             try:
-                resp = requests.get(url, timeout=6)
+                resp = session.get(url, timeout=8)
                 if resp.status_code != 200:
                     continue
                 payload = resp.json()
@@ -390,9 +445,7 @@ def fetch_recent_finished_results(days_back: int, cache_bust: int) -> dict[str, 
 
             for event in payload.get("events", []):
                 parsed = _parse_espn_event(event, league_name, weight)
-                if not parsed:
-                    continue
-                if is_upcoming_fixture(parsed):
+                if not parsed or is_upcoming_fixture(parsed):
                     continue
                 key = f"{parsed['home'].strip().lower()}||{parsed['away'].strip().lower()}"
                 results_by_pair[key] = (int(parsed["home_score"]), int(parsed["away_score"]))
@@ -510,39 +563,61 @@ def compute_session_pnl(tickets: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 # ==============================================================================
-# SMART SLIP BUILDER (STRICTLY UPCOMING MATCHES)
+# FORM-SCORED SLIP BUILDER (MAX 4 LEGS, SAFE MARKETS, UPCOMING ONLY)
 # ==============================================================================
+def _fixture_confidence_score(fix: dict[str, Any]) -> float:
+    weight_pts = float(fix.get("weight", 1.0)) * 12.0
+    home_str = float(fix.get("home_strength", 5.0))
+    away_str = float(fix.get("away_strength", 5.0))
+    # Reward strong home form + clear positive form differential over away side
+    form_edge = (home_str * 1.4) - (away_str * 0.8) + 2.0
+    return weight_pts + form_edge
+
+
 def build_smart_slip(
     fixtures: list[dict[str, Any]],
     target_odds: float,
     market_multiplier: float,
+    max_legs: int = 4,
 ) -> tuple[list[dict[str, Any]], float]:
     eligible = [f for f in fixtures if is_upcoming_fixture(f)]
     if not eligible:
         return [], 1.0
 
+    # Rank fixtures by strength & reliability instead of random shuffle
     rng = random.Random()
-    pool = eligible.copy()
-    rng.shuffle(pool)
+    ranked_pool = sorted(
+        eligible,
+        key=lambda f: (_fixture_confidence_score(f), rng.random() * 0.4),
+        reverse=True,
+    )
+
+    safe_markets = [
+        m for m in MARKET_TEMPLATES
+        if m["market"] in {"Double Chance 1X", "Over 1.5 Match Goals", "Home Team Over 0.5 Goals"}
+    ]
 
     selected_legs: list[dict[str, Any]] = []
     running_odds = 1.0
-    max_legs = min(10, len(pool))
+    capped_legs = max(2, min(4, int(max_legs)))
 
-    for fix in pool:
-        if len(selected_legs) >= max_legs:
+    for fix in ranked_pool:
+        if len(selected_legs) >= capped_legs:
             break
         if running_odds >= target_odds and len(selected_legs) >= 2:
             break
 
-        candidates = sorted(
-            MARKET_TEMPLATES,
-            key=lambda m: abs(
-                (running_odds * round(m["base_odds"] * float(fix.get("weight", 1.0)) * market_multiplier, 2))
-                - target_odds
-            ),
-        )
-        chosen_mkt = candidates[0] if running_odds * 1.4 < target_odds else rng.choice(MARKET_TEMPLATES[:4])
+        home_s = float(fix.get("home_strength", 5.0))
+        away_s = float(fix.get("away_strength", 5.0))
+
+        # Choose market aligned with team strength profile
+        if home_s >= away_s + 2.5:
+            chosen_mkt = safe_markets[0]  # Double Chance 1X
+        elif (home_s + away_s) >= 12.0:
+            chosen_mkt = safe_markets[1]  # Over 1.5 Match Goals
+        else:
+            chosen_mkt = safe_markets[2]  # Home Team Over 0.5 Goals
+
         leg_odds = round(
             max(1.15, chosen_mkt["base_odds"] * float(fix.get("weight", 1.0)) * market_multiplier),
             2,
@@ -665,7 +740,7 @@ def render_terminal(sb: Client | None) -> None:
         selected_window_label = st.selectbox(
             "Fixture Window",
             list(window_options.keys()),
-            index=0,
+            index=2,
         )
         window_days = window_options[selected_window_label]
 
@@ -685,10 +760,11 @@ def render_terminal(sb: Client | None) -> None:
             st.session_state.current_slip = []
             st.rerun()
 
-        fixtures, active_leagues = fetch_espn_fixtures(
+        fixtures, active_leagues, feed_errors = fetch_espn_fixtures(
             window_days=window_days,
             cache_bust=st.session_state.fixture_cache_bust,
         )
+        st.session_state.last_feed_errors = feed_errors
 
         st.divider()
         with st.expander(f"League Feed Status ({len(active_leagues)}/16)", expanded=False):
@@ -697,6 +773,10 @@ def render_terminal(sb: Client | None) -> None:
                     st.write(f"`{cnt:02d}` · {lg_name}")
             else:
                 st.caption("No upcoming fixtures in this window.")
+            if feed_errors:
+                st.caption("Feed warnings:")
+                for err in feed_errors[:3]:
+                    st.caption(err)
 
     finished_map = fetch_recent_finished_results(
         days_back=7,
@@ -718,7 +798,7 @@ def render_terminal(sb: Client | None) -> None:
     sync_status = "SUPABASE SYNCED" if sb else "LOCAL SESSION"
 
     st.title("AlphaStake")
-    st.caption(f"Operator: {st.session_state.username} · {sync_status} · Auto P&L Active")
+    st.caption(f"Operator: {st.session_state.username} · {sync_status} · Form Engine + Auto P&L")
 
     m1, m2, m3, m4 = st.columns(4)
     with m1:
@@ -747,13 +827,13 @@ def render_terminal(sb: Client | None) -> None:
     with tab_slip:
         with st.container(border=True):
             st.subheader("Slip Generator")
-            c1, c2, c3 = st.columns([1, 1, 1.1], vertical_alignment="bottom")
+            c1, c2, c3, c4 = st.columns([1, 1, 0.9, 1.1], vertical_alignment="bottom")
             with c1:
                 target_odds = st.number_input(
                     "Target Total Odds",
                     min_value=1.20,
-                    max_value=100.0,
-                    value=3.50,
+                    max_value=50.0,
+                    value=2.50,
                     step=0.25,
                 )
             with c2:
@@ -765,6 +845,8 @@ def render_terminal(sb: Client | None) -> None:
                     step=500,
                 )
             with c3:
+                max_legs = st.selectbox("Max Legs", options=[2, 3, 4], index=1)
+            with c4:
                 generate_clicked = st.button(
                     "Generate Smart Slip",
                     type="primary",
@@ -776,6 +858,7 @@ def render_terminal(sb: Client | None) -> None:
                     fixtures=fixtures,
                     target_odds=float(target_odds),
                     market_multiplier=multiplier,
+                    max_legs=int(max_legs),
                 )
                 if not legs:
                     st.warning("No upcoming fixtures in this window. Try 7-Day Schedule or Refresh Feed Cache.")
