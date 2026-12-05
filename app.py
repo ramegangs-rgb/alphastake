@@ -1,23 +1,13 @@
 """AlphaStake — Streamlit football accumulator terminal.
 
-Revision notes (what changed vs. the previous version):
-  * Settlement only uses genuinely finished matches (a live 60' score is no
-    longer written into the "finished" map and used to settle a ticket).
-  * Status parsing uses word-boundary regexes, so "Postponed" is no longer
-    treated as "post" (finished) and dropped from the feed.
-  * Passwords are PBKDF2-HMAC-SHA256 with a per-user salt; the plaintext
-    comparison branch is gone. Legacy unsalted SHA-256 hashes still sign in and
-    are upgraded transparently on the next successful login.
-  * Login failures no longer reveal whether a username exists.
-  * The slip's stake/odds are stored when it is generated, so the payout shown
-    matches the ticket that was actually saved.
-  * ROI is computed against settled stake (exposure), not against every ticket.
-  * Ambiguous team-name matches are reported as unknown instead of settling on
-    the wrong fixture; unknown markets leave a ticket pending.
-  * Fixture/results scraping is parallel (thread-local sessions, bounded
-    workers, one retry) instead of ~128 sequential requests.
-  * Ticket numbering no longer collides after deletions; small helpers guard
-    int/float conversions.
+Invariants worth keeping in mind when editing:
+  * Only genuinely finished matches settle a ticket (a live 60' score is not a
+    result), undecidable legs leave the ticket pending, and an ambiguous team
+    match is treated as undecidable rather than guessed.
+  * Passwords are PBKDF2-HMAC-SHA256 with a per-user salt; legacy unsalted
+    SHA-256 hashes still sign in and are rehashed on that login.
+  * A saved ticket keeps the stake/odds it was generated with, and ROI is
+    measured against settled stake (exposure), not open tickets.
 """
 
 from __future__ import annotations
@@ -64,14 +54,11 @@ LEAGUE_CONFIG: list[dict[str, Any]] = [
     {"name": "Turkish Süper Lig", "slug": "tur.1", "weight": 1.02},
 ]
 
-LEAGUE_NAME_BY_SLUG = {cfg["slug"]: cfg["name"] for cfg in LEAGUE_CONFIG}
-
+# Only markets the slip builder can actually select need base odds here.
 MARKET_TEMPLATES: list[dict[str, Any]] = [
     {"market": "Double Chance 1X", "base_odds": 1.27},
     {"market": "Over 1.5 Match Goals", "base_odds": 1.24},
     {"market": "Home Team Over 0.5 Goals", "base_odds": 1.21},
-    {"market": "Both Teams to Score (BTTS - Yes)", "base_odds": 1.34},
-    {"market": "Over 2.5 Match Goals", "base_odds": 1.62},
 ]
 MARKET_BY_NAME = {m["market"]: m for m in MARKET_TEMPLATES}
 
@@ -124,40 +111,32 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _leg_field(leg: Any, key: str, default: str) -> str:
+    """Read one display field from a leg/fixture dict.
+
+    Fixtures and saved legs use the same keys, so there is nothing to guess.
+    """
+    if isinstance(leg, dict):
+        value = leg.get(key)
+        if value:
+            return str(value)
+    return default
+
+
 def get_leg_match(leg: Any) -> str:
-    if isinstance(leg, str):
-        return leg
-    if not isinstance(leg, dict):
-        return "Match"
-    home = leg.get("home") or leg.get("home_team")
-    away = leg.get("away") or leg.get("away_team")
-    fallback = f"{home} vs {away}" if home and away else "Match"
-    return str(
-        leg.get("matchup")
-        or leg.get("match")
-        or leg.get("fixture")
-        or leg.get("event")
-        or leg.get("name")
-        or fallback
-    )
+    return _leg_field(leg, "matchup", "Match")
 
 
 def get_leg_league(leg: Any) -> str:
-    if not isinstance(leg, dict):
-        return "League"
-    return str(leg.get("league") or leg.get("competition") or "League")
+    return _leg_field(leg, "league", "League")
 
 
 def get_leg_kickoff(leg: Any) -> str:
-    if not isinstance(leg, dict):
-        return "Upcoming"
-    return str(leg.get("kickoff") or leg.get("time") or leg.get("date") or "Upcoming")
+    return _leg_field(leg, "kickoff", "Upcoming")
 
 
 def get_leg_market(leg: Any) -> str:
-    if not isinstance(leg, dict):
-        return "Market"
-    return str(leg.get("market") or leg.get("pick") or leg.get("selection") or "Market")
+    return _leg_field(leg, "market", "Market")
 
 
 def get_leg_odds(leg: Any) -> float:
@@ -209,11 +188,7 @@ st.markdown(
 # PASSWORD HASHING
 # ==============================================================================
 def hash_password(password: str) -> str:
-    """PBKDF2-HMAC-SHA256 with a random per-user salt.
-
-    Unsalted SHA-256 (the previous scheme) is trivially reversible with rainbow
-    tables, so it is only supported for verification, never written again.
-    """
+    """PBKDF2-HMAC-SHA256 with a random per-user salt."""
     salt = secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS
@@ -230,13 +205,17 @@ def verify_password(password: str, stored: str) -> tuple[bool, bool]:
     if stored.startswith("pbkdf2_sha256$"):
         try:
             _scheme, iterations, salt, expected = stored.split("$", 3)
+            iterations_int = int(iterations)
             derived = hashlib.pbkdf2_hmac(
-                "sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iterations)
+                "sha256",
+                password.encode("utf-8"),
+                salt.encode("utf-8"),
+                iterations_int,
             ).hex()
         except (ValueError, TypeError):
             return False, False
         is_valid = hmac.compare_digest(derived, expected)
-        return is_valid, is_valid and int(iterations) < PBKDF2_ITERATIONS
+        return is_valid, is_valid and iterations_int < PBKDF2_ITERATIONS
 
     # Legacy unsalted SHA-256: verify, then migrate on success.
     legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
@@ -268,9 +247,6 @@ def init_session_state() -> None:
         "tickets": [],
         "current_slip": [],
         "current_slip_stake": 0,
-        "current_slip_odds": 0.0,
-        "fixture_cache_bust": 0,
-        "last_feed_errors": [],
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -323,31 +299,12 @@ def update_ticket_status_in_db(
     sb: Client | None, username: str, ticket: dict[str, Any], new_status: str
 ) -> None:
     ticket["status"] = new_status
-    if not sb:
-        return
-
+    # Every ticket that came back from the DB carries its db_id (see
+    # load_user_tickets) and every new one gets it on insert.
     db_id = ticket.get("db_id")
-    if db_id is not None:
-        sb.table("user_tickets").update({"ticket_data": ticket}).eq("id", db_id).execute()
+    if not sb or db_id is None:
         return
-
-    # Legacy rows saved before db_id was tracked: match on created_at only.
-    created_at = ticket.get("created_at")
-    if not created_at:
-        return
-    rows = (
-        sb.table("user_tickets")
-        .select("id, ticket_data")
-        .eq("username", username)
-        .execute()
-        .data
-        or []
-    )
-    for row in rows:
-        if (row.get("ticket_data") or {}).get("created_at") == created_at:
-            sb.table("user_tickets").update({"ticket_data": ticket}).eq("id", row["id"]).execute()
-            ticket["db_id"] = row["id"]
-            break
+    sb.table("user_tickets").update({"ticket_data": ticket}).eq("id", db_id).execute()
 
 
 def update_weights_in_db(sb: Client | None, username: str, weights: dict[str, Any]) -> None:
@@ -355,6 +312,18 @@ def update_weights_in_db(sb: Client | None, username: str, weights: dict[str, An
     if not sb:
         return
     sb.table("users").update({"weights": weights}).eq("username", username).execute()
+
+
+def _adjust_weights(weights: dict[str, Any], won: bool) -> dict[str, Any]:
+    """One nudge of the session weights; shared by auto- and manual settlement."""
+    multiplier = _as_float(weights.get("market_multiplier"), 1.00)
+    penalties = _as_int(weights.get("penalties"), 0)
+    if won:
+        multiplier = round(min(1.30, multiplier + 0.01), 2)
+    else:
+        multiplier = round(max(0.80, multiplier - 0.01), 2)
+        penalties += 1
+    return {"market_multiplier": multiplier, "penalties": penalties}
 
 
 # ==============================================================================
@@ -512,9 +481,8 @@ def _parse_espn_event(
 
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_espn_fixtures(
-    window_days: int, cache_bust: int
+    window_days: int,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
-    _ = cache_bust  # cache key only
     now_utc = _now_utc()
     cutoff_utc = now_utc + timedelta(days=window_days)
     dates_to_query = [
@@ -556,11 +524,8 @@ def fetch_espn_fixtures(
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_recent_finished_results(
-    days_back: int, cache_bust: int
-) -> dict[str, tuple[int, int]]:
+def fetch_recent_finished_results(days_back: int) -> dict[str, tuple[int, int]]:
     """Map "home||away" (lowercase) -> final score, completed matches only."""
-    _ = cache_bust
     now_utc = _now_utc()
     dates_to_query = [
         (now_utc - timedelta(days=offset)).strftime("%Y%m%d")
@@ -633,13 +598,11 @@ def _find_match_score(
     if direct is not None:
         return direct
 
-    candidates = [
-        scores
-        for pair_key, scores in finished_map.items()
-        if (lambda h, a: _teams_match(home_key, h) and _teams_match(away_key, a))(
-            *pair_key.split("||", 1)
-        )
-    ]
+    candidates: list[tuple[int, int]] = []
+    for pair_key, scores in finished_map.items():
+        home_result, away_result = pair_key.split("||", 1)
+        if _teams_match(home_key, home_result) and _teams_match(away_key, away_result):
+            candidates.append(scores)
     # More than one possible fixture means we cannot safely settle: skip.
     return candidates[0] if len(candidates) == 1 else None
 
@@ -652,8 +615,10 @@ def auto_settle_tickets(
     finished_map: dict[str, tuple[int, int]],
 ) -> tuple[int, dict[str, Any]]:
     settled_count = 0
-    cur_mult = _as_float(weights.get("market_multiplier"), 1.00)
-    cur_pen = _as_int(weights.get("penalties"), 0)
+    updated_weights = {
+        "market_multiplier": _as_float(weights.get("market_multiplier"), 1.00),
+        "penalties": _as_int(weights.get("penalties"), 0),
+    }
     weights_changed = False
 
     for ticket in tickets:
@@ -674,17 +639,15 @@ def auto_settle_tickets(
 
         if any(outcome is False for outcome in leg_outcomes):
             update_ticket_status_in_db(sb, username, ticket, "Lost")
-            cur_mult = round(max(0.80, cur_mult - 0.01), 2)
-            cur_pen += 1
-            weights_changed = True
-            settled_count += 1
+            updated_weights = _adjust_weights(updated_weights, won=False)
         elif all(outcome is True for outcome in leg_outcomes):
             update_ticket_status_in_db(sb, username, ticket, "Won")
-            cur_mult = round(min(1.30, cur_mult + 0.01), 2)
-            weights_changed = True
-            settled_count += 1
+            updated_weights = _adjust_weights(updated_weights, won=True)
+        else:
+            continue  # still undecidable: leave the ticket pending
+        weights_changed = True
+        settled_count += 1
 
-    updated_weights = {"market_multiplier": cur_mult, "penalties": cur_pen}
     if weights_changed:
         update_weights_in_db(sb, username, updated_weights)
 
@@ -696,36 +659,43 @@ def _ticket_stake(ticket: dict[str, Any]) -> int:
 
 
 def _ticket_payout(ticket: dict[str, Any]) -> int:
-    stake = _ticket_stake(ticket)
     payout = _as_int(ticket.get("est_payout"), 0)
-    return payout or int(round(stake * _as_float(ticket.get("odds"), 1.0)))
+    return payout or int(round(_ticket_stake(ticket) * _as_float(ticket.get("odds"), 1.0)))
 
 
 def compute_session_pnl(tickets: list[dict[str, Any]]) -> dict[str, Any]:
-    settled = [t for t in tickets if t.get("status") in {"Won", "Lost"}]
-    won_tickets = [t for t in settled if t.get("status") == "Won"]
-    pending_tickets = [t for t in tickets if t.get("status") not in {"Won", "Lost"}]
-
-    total_staked = sum(_ticket_stake(t) for t in tickets)
-    settled_staked = sum(_ticket_stake(t) for t in settled)
-
+    total_staked = 0
+    settled_staked = 0
+    settled_count = 0
+    won_count = 0
+    pending_count = 0
     net_pnl = 0
-    for ticket in settled:
+
+    for ticket in tickets:
         stake = _ticket_stake(ticket)
-        if ticket.get("status") == "Won":
+        status = ticket.get("status")
+        total_staked += stake
+        if status == "Won":
             net_pnl += _ticket_payout(ticket) - stake
-        else:
+        elif status == "Lost":
             net_pnl -= stake
+        else:
+            pending_count += 1
+            continue
+        settled_count += 1
+        settled_staked += stake
+        if status == "Won":
+            won_count += 1
 
     # ROI must use the money actually at risk (settled), not open exposure.
     roi_pct = (net_pnl / settled_staked * 100.0) if settled_staked > 0 else 0.0
-    win_rate = (len(won_tickets) / len(settled) * 100.0) if settled else 0.0
+    win_rate = (won_count / settled_count * 100.0) if settled_count else 0.0
     return {
         "total_staked": total_staked,
         "settled_staked": settled_staked,
-        "settled_count": len(settled),
-        "won_count": len(won_tickets),
-        "pending_count": len(pending_tickets),
+        "settled_count": settled_count,
+        "won_count": won_count,
+        "pending_count": pending_count,
         "net_pnl": net_pnl,
         "roi_pct": roi_pct,
         "win_rate": win_rate,
@@ -817,7 +787,6 @@ def _start_session(username: str, weights: dict[str, Any], tickets: list[dict[st
     st.session_state.tickets = tickets
     st.session_state.current_slip = []
     st.session_state.current_slip_stake = 0
-    st.session_state.current_slip_odds = 0.0
 
 
 def render_auth_screen(sb: Client | None) -> None:
@@ -882,12 +851,11 @@ def render_auth_screen(sb: Client | None) -> None:
                     elif sb and fetch_user_record(sb, new_user):
                         st.error("Username already exists. Sign in instead.")
                     else:
-                        pw_hash = hash_password(new_pw)
                         if sb:
                             sb.table("users").insert(
                                 {
                                     "username": new_user,
-                                    "password": pw_hash,
+                                    "password": hash_password(new_pw),
                                     "weights": dict(DEFAULT_WEIGHTS),
                                 }
                             ).execute()
@@ -915,7 +883,6 @@ def render_terminal(sb: Client | None) -> None:
         window_days = window_options[selected_window_label]
 
         if st.button("Refresh Feed Cache", use_container_width=True):
-            st.session_state.fixture_cache_bust += 1
             fetch_espn_fixtures.clear()
             fetch_recent_finished_results.clear()
             st.rerun()
@@ -929,11 +896,7 @@ def render_terminal(sb: Client | None) -> None:
             st.session_state.current_slip = []
             st.rerun()
 
-        fixtures, active_leagues, feed_errors = fetch_espn_fixtures(
-            window_days=window_days,
-            cache_bust=st.session_state.fixture_cache_bust,
-        )
-        st.session_state.last_feed_errors = feed_errors
+        fixtures, active_leagues, feed_errors = fetch_espn_fixtures(window_days=window_days)
 
         st.divider()
         with st.expander(f"League Feed Status ({len(active_leagues)}/16)", expanded=False):
@@ -947,11 +910,8 @@ def render_terminal(sb: Client | None) -> None:
                 for err in feed_errors[:3]:
                     st.caption(err)
 
-    finished_map = fetch_recent_finished_results(
-        days_back=7,
-        cache_bust=st.session_state.fixture_cache_bust,
-    )
-    auto_settled_now, updated_weights = auto_settle_tickets(
+    finished_map = fetch_recent_finished_results(days_back=7)
+    auto_settled_now, weights = auto_settle_tickets(
         sb=sb,
         username=st.session_state.username,
         tickets=st.session_state.tickets,
@@ -961,7 +921,6 @@ def render_terminal(sb: Client | None) -> None:
     if auto_settled_now > 0 and sb:
         st.session_state.tickets = load_user_tickets(sb, st.session_state.username)
 
-    weights = updated_weights
     multiplier = _as_float(weights.get("market_multiplier"), 1.00)
     penalties = _as_int(weights.get("penalties"), 0)
     sync_status = "SUPABASE SYNCED" if sb else "LOCAL SESSION"
@@ -1054,7 +1013,6 @@ def render_terminal(sb: Client | None) -> None:
                     # cannot drift from the ticket when the inputs change.
                     st.session_state.current_slip = legs
                     st.session_state.current_slip_stake = stake_value
-                    st.session_state.current_slip_odds = total_odds
                     if sb:
                         st.session_state.tickets = load_user_tickets(sb, st.session_state.username)
                     st.rerun()
@@ -1102,7 +1060,6 @@ def render_terminal(sb: Client | None) -> None:
                 st.subheader(f"Ticket Log ({len(tickets)})")
             with h_mid:
                 if st.button("Auto-Check Results", use_container_width=True):
-                    st.session_state.fixture_cache_bust += 1
                     fetch_recent_finished_results.clear()
                     st.rerun()
             with h_right:
@@ -1137,10 +1094,7 @@ def render_terminal(sb: Client | None) -> None:
                             update_weights_in_db(
                                 sb,
                                 st.session_state.username,
-                                {
-                                    "market_multiplier": round(min(1.30, multiplier + 0.01), 2),
-                                    "penalties": penalties,
-                                },
+                                _adjust_weights(weights, won=True),
                             )
                             st.rerun()
                     with b2:
@@ -1151,10 +1105,7 @@ def render_terminal(sb: Client | None) -> None:
                             update_weights_in_db(
                                 sb,
                                 st.session_state.username,
-                                {
-                                    "market_multiplier": round(max(0.80, multiplier - 0.01), 2),
-                                    "penalties": penalties + 1,
-                                },
+                                _adjust_weights(weights, won=False),
                             )
                             st.rerun()
                     with b3:
@@ -1193,7 +1144,6 @@ def render_terminal(sb: Client | None) -> None:
                 )
             with top_r:
                 if st.button("Sync Live Results", type="primary", use_container_width=True):
-                    st.session_state.fixture_cache_bust += 1
                     fetch_recent_finished_results.clear()
                     st.rerun()
 
